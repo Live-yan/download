@@ -1,0 +1,123 @@
+name: Consolidate Kylin V11 ARM64 offline bundle
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - offline/kylin-v11-arm64-20261229
+    paths:
+      - .github/workflows/kylin-v11-arm64-bundle.yml
+      - requests/kylin-v11-arm64-bundle.md
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_TAG: kylin-v11-arm64-52545186366
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify original twelve installation packages and three corresponding source archives
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p Kylin-V11-ARM64/sources volumes
+          gh api "repos/$GH_REPO/releases/tags/$SOURCE_TAG" > old-release.json
+          jq -e '.draft == false and .tag_name == "kylin-v11-arm64-52545186366"' old-release.json >/dev/null
+          cat > wanted <<'EOF'
+            gitlab-ce-linux-arm64.tar.gz
+            mysql-linux-arm64.tar.gz
+            redis-linux-arm64.tar.gz
+            nacos-linux-arm64.tar.gz
+            kafka-linux-arm64.tar.gz
+            nginx-linux-arm64.tar.gz
+            minio-RELEASE.2025-10-15T17-29-55Z-linux-arm64.tar.gz
+            amazon-corretto-21.0.13.1.2-linux-aarch64.tar.gz
+            apache-maven-3.9.16-bin.tar.gz
+            node-v22.24.0-linux-arm64.tar.xz
+            docker-29.10.2.tgz
+            docker-compose-linux-aarch64
+            minio-RELEASE.2025-10-15T17-29-55Z-corresponding-source.tar.gz
+            jdk-corretto-21.0.13.1.2-source.tar.gz
+            redis-8.8.6-source.tar.gz
+          EOF
+          while IFS= read -r name; do
+            name="$(echo "$name" | xargs)"
+            test -n "$name"
+            dest=Kylin-V11-ARM64
+            case "$name" in *-source.tar.gz) dest="$dest/sources";; esac
+            digest="$(jq -er --arg name "$name" '.assets[] | select(.name==$name and .state=="uploaded") | .digest | select(startswith("sha256:")) | sub("^sha256:";"")' old-release.json)"
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            for attempt in 1 2 3; do
+              if gh release download "$SOURCE_TAG" --pattern "$name" --dir "$dest" --clobber; then
+                break
+              fi
+              sleep 5
+            done
+            printf '%s  %s\n' "$digest" "$dest/$name" | sha256sum -c -
+          done < wanted
+          test "$(find Kylin-V11-ARM64 -type f | wc -l)" -eq 15
+          cp "$GITHUB_WORKSPACE/requests/kylin-v11-arm64-bundle.md" Kylin-V11-ARM64/安装指南.md
+      - name: Create and read back a split TAR archive
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tar -cf - Kylin-V11-ARM64 | split -b 1800M -d -a 3 - volumes/Kylin-V11-ARM64-offline.tar.part-
+          cat volumes/Kylin-V11-ARM64-offline.tar.part-* | tar -tf -
+          cat volumes/Kylin-V11-ARM64-offline.tar.part-* | tar -df -
+          for file in volumes/*; do
+            test -s "$file"
+            test "$(stat -c %s "$file")" -lt 2147483648
+          done
+          ls -lh volumes
+      - name: Publish only the verified archive volumes
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tag="kylin-v11-arm64-bundle-$GITHUB_RUN_ID"
+          cat > release-notes.md <<'EOF'
+          飞腾 / 麒麟桌面 V11 ARM64 离线安装合集，使用前一版已经通过 Actions 的同一批次安装包重新打包，版本不变。
+
+          包含 GitLab CE、MySQL、Redis、Nacos、MinIO、Kafka、JDK、Nginx、Maven、Node.js、Docker、Docker Compose 和中文安装指南。对应源码归入 sources/，原始软件包及许可证不修改。Release 只上传合集分卷，不单独发布校验文件或 TXT。
+
+          下载本 Release 的全部 .tar.part-* 分卷，放在同一目录。Linux 下运行：
+          ```bash
+          cat Kylin-V11-ARM64-offline.tar.part-* | tar -xf -
+          cd Kylin-V11-ARM64
+          ```
+          具体安装请查看目录中的 安装指南.md。GitHub 自动提供的 Source code (zip/tar.gz) 不是软件安装合集，无需下载。
+
+          目标镜像：Kylin-Desktop-V11-2603-Release-20260228-ARM64.iso。已验证包架构及本次重组后的内容；尚未在目标麒麟真机安装验证。MinIO 为归档社区版上游标签的 ARM64 自构建，非当前受支持生产版。
+          EOF
+          if gh release view "$tag" --json isDraft -q .isDraft > draft-status; then
+            grep -qx true draft-status
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Kylin V11 ARM64 Offline Bundle ($GITHUB_RUN_ID)" --notes-file release-notes.md
+          fi
+          for file in volumes/*; do
+            for attempt in 1 2 3; do
+              if gh release upload "$tag" "$file" --clobber; then break; fi
+              sleep 10
+            done
+          done
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > remote
+          (cd volumes && printf '%s\n' *) | sort > local
+          diff -u local remote
+          # Compare the published draft asset sizes to local files before making it public.
+          gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name==\"$tag\") | .id" > release-id
+          test "$(wc -l < release-id)" -eq 1
+          gh api "repos/$GH_REPO/releases/$(cat release-id)/assets?per_page=100" > uploaded.json
+          for file in volumes/*; do
+            size="$(jq -er --arg name "${file##*/}" '.[] | select(.name==$name and .state=="uploaded") | .size' uploaded.json)"
+            test "$size" -eq "$(stat -c %s "$file")"
+            digest="$(jq -er --arg name "${file##*/}" '.[] | select(.name==$name and .state=="uploaded") | .digest | select(startswith("sha256:")) | sub("^sha256:";"")' uploaded.json)"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+          done
+          gh release edit "$tag" --draft=false --latest=false
+          gh release view "$tag" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[]|{name,size}]}'
