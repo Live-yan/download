@@ -119,13 +119,13 @@ case "$component" in
     go mod download
     go mod verify
     go mod vendor
-    flags="$(MINIO_RELEASE=RELEASE go run -mod=vendor buildscripts/gen-ldflags.go)"
-    go build -mod=vendor -trimpath -ldflags "$flags" -o "$work/minio" .
+    flags="$(MINIO_RELEASE=RELEASE MINIO_HOTFIX=offline-repack go run -mod=vendor buildscripts/gen-ldflags.go 2025-10-15T17:29:55Z)"
+    go build -mod=vendor -tags kqueue -trimpath -ldflags "$flags" -o "$work/minio" .
     arm_elf "$work/minio"; "$work/minio" --version
     cp LICENSE "$work/"
     tar -czf "$out/minio-$version-linux-arm64.tar.gz" -C "$work" minio LICENSE
     # Preserve the tag, all source and build-time dependency sources, with build instructions.
-    printf '%s\n' "GOTOOLCHAIN=go1.24.8 CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build -mod=vendor -trimpath -ldflags '$flags' -o minio ." > OFFLINE-BUILD.txt
+    printf '%s\n' "GOTOOLCHAIN=go1.24.8 CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build -mod=vendor -tags kqueue -trimpath -ldflags '$flags' -o minio ." > OFFLINE-BUILD.txt
     tar --exclude=.git -czf "$out/minio-$version-corresponding-source.tar.gz" -C "$work" source
     split_large "$out/minio-$version-corresponding-source.tar.gz"
     ;;
