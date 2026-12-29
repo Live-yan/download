@@ -29,9 +29,11 @@ split_large() {
   fi
 }
 save_image() {
-  local image="$1" expected="$2" stem="$component-linux-arm64" ref actual
-  ref="$image"
-  if [[ -n "$expected" ]]; then ref="$image@$expected"; fi
+  local upstream="$1" expected="$2" image stem="$component-linux-arm64" ref actual
+  image="$upstream"
+  if [[ $# -ge 3 ]]; then image="$3"; fi
+  ref="$upstream"
+  if [[ -n "$expected" ]]; then ref="$upstream@$expected"; fi
   docker pull --platform linux/arm64 "$ref"
   docker tag "$ref" "$image"
   actual="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
@@ -39,7 +41,11 @@ save_image() {
   docker image inspect "$image" > "$out/$stem-image-info.json"
   docker image inspect "$image" --format 'image={{json .RepoTags}} digests={{json .RepoDigests}} platform={{.Os}}/{{.Architecture}}' | tee "$out/$stem-image.txt"
   printf 'source=%s\n' "$ref" >> "$out/$stem-image.txt"
-  docker save --platform linux/arm64 "$image" | gzip -1 > "$out/$stem.tar.gz"
+  if docker save --help | grep -q -- --platform; then
+    docker save --platform linux/arm64 "$image" | gzip -1 > "$out/$stem.tar.gz"
+  else
+    docker save "$image" | gzip -1 > "$out/$stem.tar.gz"
+  fi
   gzip -t "$out/$stem.tar.gz"
   # Verify actual saved config rather than assuming the tag/platform is sufficient.
   python3 - "$out/$stem.tar.gz" "$image" <<'PY'
@@ -57,10 +63,13 @@ PY
 case "$component" in
   gitlab-ce) save_image gitlab/gitlab-ce:19.7.0-ce.0 sha256:c11e60b349443d059c91536e00e0bce7ab8f983229f9adb95719bf3555a9e513 ;;
   mysql) save_image mysql:8.4.13.1 sha256:9383fe8488eed253a405b250b4bd621c7e9ad868b62002d71a310ee94feac17f ;;
-  redis) save_image redis:8.8.6 "" ;;
+  redis)
+    save_image arm64v8/redis:8.8.6-trixie sha256:1019029324bac1c8e340c0f7cc2d2341c53834660990379dd2ab684f3e6af3ca redis:8.8.6
+    fetch_sha https://github.com/redis/redis/archive/refs/tags/8.8.6.tar.gz redis-8.8.6-source.tar.gz fb917ac532b3d50a688f1b2f7adb1821d506d81b94b7b6b5d925a17b338290d8
+    ;;
   nacos) save_image nacos/nacos-server:v3.3.1 sha256:dd14cc902434eca3707a7f98991b73a594313ea3cc505f8345082e08dfc3be2f ;;
   kafka) save_image apache/kafka:4.3.2 sha256:46381c24a695b004d4f0a3a1ca7e5f5de20b3e406b95ab31c05d33327f21339e ;;
-  nginx) save_image nginx:1.30.9 "" ;;
+  nginx) save_image nginx:1.30.9 sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652 ;;
   jdk)
     f=amazon-corretto-21.0.13.1.2-linux-aarch64.tar.gz
     fetch_sha "https://corretto.aws/downloads/resources/21.0.13.1.2/$f" "$f" 55751c47c7e3be3b33af43ccdcf3a6f4814d308390b7400477594d421bd16a53
@@ -116,7 +125,7 @@ case "$component" in
     cp LICENSE "$work/"
     tar -czf "$out/minio-$version-linux-arm64.tar.gz" -C "$work" minio LICENSE
     # Preserve the tag, all source and build-time dependency sources, with build instructions.
-    printf '%s\n' 'GOTOOLCHAIN=go1.24.8 CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build -mod=vendor -trimpath -o minio .' > OFFLINE-BUILD.txt
+    printf '%s\n' "GOTOOLCHAIN=go1.24.8 CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build -mod=vendor -trimpath -ldflags '$flags' -o minio ." > OFFLINE-BUILD.txt
     tar --exclude=.git -czf "$out/minio-$version-corresponding-source.tar.gz" -C "$work" source
     split_large "$out/minio-$version-corresponding-source.tar.gz"
     ;;
