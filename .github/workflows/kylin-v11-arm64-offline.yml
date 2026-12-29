@@ -1,0 +1,88 @@
+name: Kylin Desktop V11 ARM64 offline packages
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - offline/kylin-v11-arm64-20261229
+    paths:
+      - .github/workflows/kylin-v11-arm64-offline.yml
+      - scripts/kylin-v11-arm64-offline.sh
+      - requests/kylin-v11-arm64-offline.md
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create a draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash -n scripts/kylin-v11-arm64-offline.sh
+          tag="kylin-v11-arm64-$GITHUB_RUN_ID"
+          if gh release view "$tag" --json isDraft -q .isDraft > /tmp/isdraft; then
+            grep -qx true /tmp/isdraft
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Kylin Desktop V11 ARM64 offline packages ($GITHUB_RUN_ID)" --notes-file requests/kylin-v11-arm64-offline.md
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cp requests/kylin-v11-arm64-offline.md Kylin-V11-ARM64-install-guide.md
+          sha256sum Kylin-V11-ARM64-install-guide.md > guide-SHA256SUMS
+          gh release upload "$tag" Kylin-V11-ARM64-install-guide.md guide-SHA256SUMS --clobber
+
+  package:
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        component: [gitlab-ce, mysql, redis, nacos, minio, kafka, jdk, nginx, maven, nodejs, docker, compose]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download, verify and package
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: bash scripts/kylin-v11-arm64-offline.sh "$COMPONENT" "$RUNNER_TEMP/out"
+      - name: Upload verified assets to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json isDraft --jq .isDraft | grep -qx true
+          for file in "$RUNNER_TEMP/out/"*; do
+            test -s "$file"
+            test "$(stat -c %s "$file")" -lt 2147483648
+            gh release upload "$TAG" "$file" --clobber
+          done
+
+  publish:
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Check all twelve package manifests before publication
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets --jq '.assets[].name' > /tmp/assets
+          for id in gitlab-ce mysql redis nacos minio kafka jdk nginx maven nodejs docker compose guide; do
+            grep -Fx "$id-SHA256SUMS" /tmp/assets
+          done
+          gh release edit "$TAG" --draft=false --latest=false
+          gh release view "$TAG" --json url,isDraft,assets --jq '{url,isDraft,assetCount:(.assets|length)}'
