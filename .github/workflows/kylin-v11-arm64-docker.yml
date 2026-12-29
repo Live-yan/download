@@ -1,0 +1,201 @@
+name: Kylin V11 ARM64 Docker offline image bundle
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - offline/kylin-v11-arm64-20261229
+    paths:
+      - .github/workflows/kylin-v11-arm64-docker.yml
+      - requests/kylin-v11-arm64-docker.md
+      - scripts/minio-arm64-offline.Dockerfile
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_TAG: kylin-v11-arm64-52545186366
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download verified original six images, host tools and corresponding sources
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$(uname -m)" = aarch64
+          df -h
+          mkdir -p Kylin-V11-ARM64-Docker/{sources,host,images} volumes minio-context
+          gh api "repos/$GH_REPO/releases/tags/$SOURCE_TAG" > old-release.json
+          jq -e '.draft == false and .tag_name == "kylin-v11-arm64-52545186366"' old-release.json >/dev/null
+          cat > wanted <<'EOF'
+            gitlab-ce-linux-arm64.tar.gz
+            mysql-linux-arm64.tar.gz
+            redis-linux-arm64.tar.gz
+            nacos-linux-arm64.tar.gz
+            kafka-linux-arm64.tar.gz
+            nginx-linux-arm64.tar.gz
+            docker-29.10.2.tgz
+            docker-compose-linux-aarch64
+            minio-RELEASE.2025-10-15T17-29-55Z-linux-arm64.tar.gz
+            minio-RELEASE.2025-10-15T17-29-55Z-corresponding-source.tar.gz
+            jdk-corretto-21.0.13.1.2-source.tar.gz
+            redis-8.8.6-source.tar.gz
+          EOF
+          while IFS= read -r name; do
+            name="$(echo "$name" | xargs)"
+            test -n "$name"
+            case "$name" in
+              *-source.tar.gz) dest=Kylin-V11-ARM64-Docker/sources;;
+              docker-*.tgz|docker-compose-linux-aarch64) dest=Kylin-V11-ARM64-Docker/host;;
+              minio-*-linux-arm64.tar.gz) dest=minio-context;;
+              *) dest=Kylin-V11-ARM64-Docker/images;;
+            esac
+            digest="$(jq -er --arg name "$name" '.assets[] | select(.name==$name and .state=="uploaded") | .digest | select(startswith("sha256:")) | sub("^sha256:";"")' old-release.json)"
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            for attempt in 1 2 3; do
+              if gh release download "$SOURCE_TAG" --pattern "$name" --dir "$dest" --clobber; then
+                break
+              fi
+              sleep 5
+            done
+            printf '%s  %s\n' "$digest" "$dest/$name" | sha256sum -c -
+          done < wanted
+          test "$(find Kylin-V11-ARM64-Docker/images -type f | wc -l)" -eq 6
+          cp "$GITHUB_WORKSPACE/requests/kylin-v11-arm64-docker.md" Kylin-V11-ARM64-Docker/安装指南.md
+      - name: Build or pull, verify and save four additional native ARM64 application images
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          out="$RUNNER_TEMP/Kylin-V11-ARM64-Docker/images"
+          save_image() {
+            local image="$1" name="$2"
+            test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
+            docker image inspect "$image" --format '{{json .RepoDigests}} {{.Id}}'
+            if docker save --help | grep -q -- --platform; then
+              docker save --platform linux/arm64 "$image" | gzip -1 > "$out/$name-linux-arm64.tar.gz"
+            else
+              docker save "$image" | gzip -1 > "$out/$name-linux-arm64.tar.gz"
+            fi
+            gzip -t "$out/$name-linux-arm64.tar.gz"
+          }
+          docker pull --platform linux/arm64 amazoncorretto:21.0.13
+          docker run --rm --pull=never --network none amazoncorretto:21.0.13 java -version
+          save_image amazoncorretto:21.0.13 jdk
+          docker image rm amazoncorretto:21.0.13
+          docker pull --platform linux/arm64 maven:3.9.16-amazoncorretto-21
+          docker run --rm --pull=never --network none maven:3.9.16-amazoncorretto-21 mvn -v
+          save_image maven:3.9.16-amazoncorretto-21 maven
+          docker image rm maven:3.9.16-amazoncorretto-21
+          docker pull --platform linux/arm64 node:22.24.0-bookworm-slim
+          docker run --rm --pull=never --network none node:22.24.0-bookworm-slim node -v
+          docker run --rm --pull=never --network none node:22.24.0-bookworm-slim npm -v
+          save_image node:22.24.0-bookworm-slim nodejs
+          docker image rm node:22.24.0-bookworm-slim
+          tar -xzf minio-context/minio-RELEASE.2025-10-15T17-29-55Z-linux-arm64.tar.gz -C minio-context
+          rm minio-context/*.tar.gz
+          cp "$GITHUB_WORKSPACE/scripts/minio-arm64-offline.Dockerfile" minio-context/Dockerfile
+          cp minio-context/Dockerfile Kylin-V11-ARM64-Docker/sources/MinIO.Dockerfile
+          tag=local/minio:RELEASE.2025-10-15T17-29-55Z
+          docker build --pull --platform linux/arm64 -t "$tag" minio-context
+          docker run --rm --pull=never --network none "$tag" --version
+          docker volume create minio-smoke-data
+          trap 'docker rm -f minio-smoke 2>/dev/null || true; docker volume rm minio-smoke-data 2>/dev/null || true' EXIT
+          docker run -d --pull=never --name minio-smoke -e MINIO_ROOT_USER=offline-smoke -e "MINIO_ROOT_PASSWORD=$(openssl rand -hex 24)" -v minio-smoke-data:/data -p 127.0.0.1::9000 "$tag"
+          port="$(docker port minio-smoke 9000/tcp | cut -d: -f2)"
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:$port/minio/health/live"; then break; fi
+            sleep 1
+          done
+          if ! curl -fsS "http://127.0.0.1:$port/minio/health/live"; then docker logs minio-smoke; exit 1; fi
+          save_image "$tag" minio
+          docker rm -f minio-smoke
+          docker volume rm minio-smoke-data
+          docker image rm "$tag"
+          trap - EXIT
+          test "$(find "$out" -type f | wc -l)" -eq 10
+          python3 - "$out" <<'PY'
+          import json, pathlib, sys, tarfile
+          expected = {
+              'gitlab-ce':'gitlab/gitlab-ce:19.7.0-ce.0', 'mysql':'mysql:8.4.13.1',
+              'redis':'redis:8.8.6', 'nacos':'nacos/nacos-server:v3.3.1',
+              'kafka':'apache/kafka:4.3.2', 'nginx':'nginx:1.30.9',
+              'jdk':'amazoncorretto:21.0.13', 'maven':'maven:3.9.16-amazoncorretto-21',
+              'nodejs':'node:22.24.0-bookworm-slim',
+              'minio':'local/minio:RELEASE.2025-10-15T17-29-55Z',
+          }
+          for name, tag in expected.items():
+              path = pathlib.Path(sys.argv[1]) / (name + '-linux-arm64.tar.gz')
+              with tarfile.open(path, 'r:gz') as tar:
+                  manifest = json.load(tar.extractfile('manifest.json'))
+                  assert len(manifest)==1, manifest
+                  entry=manifest[0]
+                  tags=entry['RepoTags']
+                  assert tag in tags or ('docker.io/library/'+tag) in tags, tags
+                  config=json.load(tar.extractfile(entry['Config']))
+                  assert (config['os'],config['architecture']) == ('linux','arm64')
+                  print(name, tag, 'linux/arm64 verified', flush=True)
+          PY
+          df -h
+      - name: Create and read back a split TAR archive
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tar -cf - Kylin-V11-ARM64-Docker | split -b 1800M -d -a 3 - volumes/Kylin-V11-ARM64-Docker-offline.tar.part-
+          cat volumes/Kylin-V11-ARM64-Docker-offline.tar.part-* | tar -tf -
+          cat volumes/Kylin-V11-ARM64-Docker-offline.tar.part-* | tar -df -
+          for file in volumes/*; do
+            test -s "$file"
+            test "$(stat -c %s "$file")" -lt 2147483648
+          done
+          ls -lh volumes
+      - name: Publish only the verified archive volumes
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tag="kylin-v11-arm64-docker-$GITHUB_RUN_ID"
+          cat > release-notes.md <<'EOF'
+          飞腾 / PVE ARM64 上的麒麟 V11 虚拟机离线 Docker 合集。
+          
+          10 个应用各自独立的 docker save 归档：GitLab CE、MySQL、Redis、Nacos、MinIO、Kafka、JDK、Nginx、Maven、Node.js。另有宿主机 Docker Engine 29.10.2 与 Docker Compose 5.8.1 原生 ARM64 安装包。中文指南与部分对应源码在合集内，附件只有分卷。
+          
+          下载本 Release 的全部 .tar.part-* 分卷，放入同一目录，然后：
+          ```bash
+          cat Kylin-V11-ARM64-Docker-offline.tar.part-* | tar -xf -
+          cd Kylin-V11-ARM64-Docker
+          ```
+          images/ 下每个镜像使用 docker load -i 独立导入，host/ 下为 Docker 安装工具。GitHub 自动生成的 Source code 无需下载。
+          
+          已检查 10 个镜像保存归档的平台为 linux/arm64；JDK、Maven、Node.js、MinIO 版本命令和 MinIO 本机健康检查在原生 ARM64 runner 上执行。目标飞腾麒麟虚拟机安装仍需验收。MinIO 为归档社区版的自建镜像，不是当前受支持生产版。
+          EOF
+          if gh release view "$tag" --json isDraft -q .isDraft > draft-status; then
+            grep -qx true draft-status
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Kylin V11 ARM64 Docker Offline Bundle ($GITHUB_RUN_ID)" --notes-file release-notes.md
+          fi
+          for file in volumes/*; do
+            for attempt in 1 2 3; do
+              if gh release upload "$tag" "$file" --clobber; then break; fi
+              sleep 10
+            done
+          done
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > remote
+          (cd volumes && printf '%s\n' *) | sort > local
+          diff -u local remote
+          # Compare the published draft asset sizes to local files before making it public.
+          gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name==\"$tag\") | .id" > release-id
+          test "$(wc -l < release-id)" -eq 1
+          gh api "repos/$GH_REPO/releases/$(cat release-id)/assets?per_page=100" > uploaded.json
+          for file in volumes/*; do
+            size="$(jq -er --arg name "${file##*/}" '.[] | select(.name==$name and .state=="uploaded") | .size' uploaded.json)"
+            test "$size" -eq "$(stat -c %s "$file")"
+            digest="$(jq -er --arg name "${file##*/}" '.[] | select(.name==$name and .state=="uploaded") | .digest | select(startswith("sha256:")) | sub("^sha256:";"")' uploaded.json)"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+          done
+          gh release edit "$tag" --draft=false --latest=false
+          gh release view "$tag" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[]|{name,size}]}'
