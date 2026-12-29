@@ -85,8 +85,15 @@ case "$component" in
     ;;
   maven)
     f=apache-maven-3.9.16-bin.tar.gz
-    url="https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/$f"
-    download "$url" "$out/$f"
+    url="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/$f"
+    # Central and ASF CDN host the same version; keep the pinned official SHA512.
+    if ! curl --fail --location --retry 1 --connect-timeout 15 --max-time 120 --output "$out/$f" "$url"; then
+      url="https://dlcdn.apache.org/maven/maven-3/3.9.16/binaries/$f"
+      if ! curl --fail --location --retry 1 --connect-timeout 15 --max-time 120 --output "$out/$f" "$url"; then
+        url="https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/$f"
+        download "$url" "$out/$f"
+      fi
+    fi
     printf '%s  %s\n' 831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6 "$out/$f" | sha512sum -c -
     printf '%s\t%s\t%s\n' "$f" "$url" "official SHA512 verified" > "$out/$component-sources.tsv"
     mkdir extract; tar -xzf "$out/$f" -C extract --strip-components=1; extract/bin/mvn -version
